@@ -426,37 +426,80 @@ class ClickerWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
-# Channels worker — uses pyautogui to interact with Chrome:
+# Channels worker — visual click approach:
 #   1. Countdown — user manually focuses the desired Chrome tab.
-#   2. Opens DevTools console (Ctrl+Shift+J), extracts all <a>MAX</a> hrefs into
-#      the clipboard via the DevTools copy() API, then closes DevTools.
-#   3. Opens each URL in a new tab via Ctrl+T + paste, with configurable delay.
+#   2. Takes a screenshot and finds all blue link-coloured clusters on screen
+#      (the "MAX" links in the Ссылка column have a distinctive blue/teal colour).
+#   3. Ctrl+clicks each cluster centre top-to-bottom (Ctrl+Click opens in new tab).
 #
-# No special Chrome launch flags required.
+# No DevTools, no JS injection, no clipboard manipulation.
+# Requires: pyautogui, numpy (both bundled in the exe via PyInstaller).
 # ---------------------------------------------------------------------------
 
-# JavaScript pasted into Chrome DevTools console.
-# DevTools' built-in copy() writes value to clipboard without permission prompts.
-# Source-verified JS: maxstat.ru renders channel links as:
-#   <a href={channel.url} target="_blank" rel="noreferrer noopener">MAX</a>
-# The text is exactly "MAX" — unique on the page, nothing else matches.
-# a.href (DOM property) always returns the absolute URL even for relative attributes.
-_JS_COPY_MAX_LINKS = (
-    "copy(JSON.stringify("
-    "[...document.querySelectorAll('a')]"
-    ".filter(a=>"
-    "a.innerText.trim()==='MAX'"
-    "&&a.href.startsWith('http')"
-    ")"
-    ".map(a=>a.href)"
-    "))"
-)
+
+def _find_blue_clusters(img_array: "np.ndarray") -> list[tuple[int, int]]:  # type: ignore[name-defined]
+    """Return (x, y) screen centres of blue-link pixel clusters, top-to-bottom.
+
+    Detection logic:
+      - Blue channel significantly exceeds red channel  (B − R > 18)
+      - Medium brightness so we skip near-black backgrounds (B > 85)
+      - Not blown-out white (B < 238)
+      - Red channel not dominant (R < 210)  — removes red/orange UI elements
+    These thresholds cover standard blue (#4287f5, #1a73e8, #0066cc) and
+    teal (#128277, #1abc9c) hyperlink colours used by most sites.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    r = img_array[:, :, 0].astype(np.int16)
+    g = img_array[:, :, 1].astype(np.int16)
+    b = img_array[:, :, 2].astype(np.int16)
+
+    mask: np.ndarray = (
+        ((b - r) > 18)
+        & (b > 85)
+        & (b < 238)
+        & (r < 210)
+    )
+
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        return []
+
+    # ── Cluster by Y: rows of text separated by gaps > 8 px ─────────────────
+    y_sorted = np.unique(ys)
+    row_gaps = np.where(np.diff(y_sorted) > 8)[0]
+    row_groups = np.split(y_sorted, row_gaps + 1)
+
+    positions: list[tuple[int, int]] = []
+    for rg in row_groups:
+        y_min, y_max = int(rg[0]), int(rg[-1])
+        in_band = (ys >= y_min) & (ys <= y_max)
+        band_xs = xs[in_band]
+
+        # ── Within each row, cluster by X: gaps > 18 px separate words ──────
+        x_sorted = np.sort(band_xs)
+        x_gaps = np.where(np.diff(x_sorted) > 18)[0]
+        x_groups = np.split(x_sorted, x_gaps + 1)
+
+        for xg in x_groups:
+            # Require enough pixels to be a real word (≥ 8 px wide on screen)
+            if len(xg) < 8:
+                continue
+            cx = int(xg.mean())
+            cy = int((y_min + y_max) / 2)
+            positions.append((cx, cy))
+
+    # Sort top-to-bottom, left-to-right
+    positions.sort(key=lambda p: (p[1], p[0]))
+    return positions
 
 
 class ChannelsWorker(QThread):
-    """Pyautogui-based: extracts MAX channel links from the currently active Chrome tab
-    and opens each one in a new tab. The countdown lets the user manually switch to
-    the right tab/window before extraction begins."""
+    """Visual autoclicker: finds blue 'MAX' links on screen by colour analysis
+    and Ctrl+clicks each one to open it in a new Chrome tab.
+
+    The user opens the catalogue page in Chrome, starts the worker, and switches
+    to Chrome during the countdown.  No DevTools or JS injection required."""
 
     countdown = pyqtSignal(int)
     progress = pyqtSignal(int, int)
@@ -498,83 +541,51 @@ class ChannelsWorker(QThread):
             return
 
         try:
-            import pyautogui
-            import pyperclip  # type: ignore  # always available (pyautogui dep)
+            import numpy as np  # noqa: PLC0415
+            import pyautogui  # noqa: PLC0415
         except Exception as exc:
-            self.failed.emit(f"Не удалось загрузить pyautogui/pyperclip: {exc}")
+            self.failed.emit(f"Не удалось загрузить pyautogui/numpy: {exc}")
             return
 
         pyautogui.FAILSAFE = True
         pyautogui.PAUSE = 0
 
-        # NOTE: We work with whatever tab/window is currently focused — the
-        # countdown gave the user time to click on the correct Chrome tab.
-        # Do NOT try to auto-focus Chrome or switch tabs — that would land us
-        # on the wrong page if multiple Chrome windows are open.
-
-        # ── Step 1: Open DevTools console, extract URLs via copy() ──────────
-        # Ctrl+Shift+J: opens Console panel AND focuses its input automatically.
-        pyautogui.hotkey("ctrl", "shift", "j")
-        self._interruptible_sleep(1500)           # enough time for DevTools to load
-        if self._stop:
-            pyautogui.hotkey("ctrl", "shift", "j")  # close before bail
-            return
-
-        # Paste JS directly — do NOT send Ctrl+A first:
-        # Ctrl+A would apply to the page (not DevTools input) if focus shifted,
-        # causing the console input to lose focus before we paste.
-        pyperclip.copy(_JS_COPY_MAX_LINKS)
-        pyautogui.hotkey("ctrl", "v")             # paste JS into console input
-        pyautogui.press("enter")                  # execute
-        self._interruptible_sleep(1000)           # wait for copy() to write clipboard
-
-        # Read URLs from clipboard (copy() wrote them there)
-        raw = pyperclip.paste()
-
-        # Close DevTools
-        pyautogui.hotkey("ctrl", "shift", "j")
-        self._interruptible_sleep(400)
-
+        # ── Step 1: Screenshot + detect blue link clusters ───────────────────
+        # Small pause so any last animation settles before we screenshot.
+        self._interruptible_sleep(200)
         if self._stop:
             return
 
-        # ── Step 2: Parse URLs ───────────────────────────────────────────────
+        screenshot = pyautogui.screenshot()
+        img_array = np.array(screenshot)
+
+        positions = _find_blue_clusters(img_array)
+
+        if not positions:
+            self.failed.emit(
+                "На экране не найдено синих ссылок.\n"
+                "Убедитесь, что страница каталога каналов видна на экране "
+                "и полностью загружена (столбец «Ссылка» со словом MAX)."
+            )
+            return
+
+        # Limit to requested count
+        positions = positions[: self.count]
+        total = len(positions)
+
+        # ── Step 2: Ctrl+click each link (opens in new tab) ──────────────────
+        pyautogui.keyDown("ctrl")
         try:
-            urls: list[str] = json.loads(raw)
-            if not isinstance(urls, list):
-                raise ValueError("not a list")
-        except Exception:
-            self.failed.emit(
-                "Не удалось получить ссылки из активной вкладки Chrome. "
-                "Убедитесь, что вкладка с каталогом каналов открыта и активна, "
-                "а DevTools (F12) свободна."
-            )
-            return
-
-        urls = [u for u in urls if isinstance(u, str) and u.startswith("http")]
-        if not urls:
-            self.failed.emit(
-                "На активной вкладке не найдено ссылок MAX. "
-                "Проверьте, что страница каталога каналов полностью загрузилась."
-            )
-            return
-
-        urls = urls[: self.count]
-        total = len(urls)
-
-        # ── Step 3: Open each URL in a new tab ──────────────────────────────
-        for idx, url in enumerate(urls):
-            if self._stop:
-                break
-            pyautogui.hotkey("ctrl", "t")         # open new tab (focuses address bar)
-            self._interruptible_sleep(250)
-            pyperclip.copy(url)
-            pyautogui.hotkey("ctrl", "v")         # paste URL into address bar
-            pyautogui.press("enter")
-            self.progress.emit(idx + 1, total)
-            if idx < total - 1:
-                if not self._interruptible_sleep(self.gap_ms):
+            for idx, (x, y) in enumerate(positions):
+                if self._stop:
                     break
+                pyautogui.click(x, y)
+                self.progress.emit(idx + 1, total)
+                if idx < total - 1:
+                    if not self._interruptible_sleep(self.gap_ms):
+                        break
+        finally:
+            pyautogui.keyUp("ctrl")
 
         if not self._stop:
             self.finished_ok.emit()
