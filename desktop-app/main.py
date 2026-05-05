@@ -437,19 +437,17 @@ class ClickerWorker(QThread):
 
 # JavaScript pasted into Chrome DevTools console.
 # DevTools' built-in copy() writes value to clipboard without permission prompts.
-# Selects <a> elements whose visible text starts with "MAX" and that live inside a
-# <td class="px-3 py-3 align-middle lg:px-4"> table cell (the structure on max.ru).
-# Tailwind classes contain colons/slashes so we use .className.includes() instead of
-# a CSS attribute selector. a.href is the DOM property — always an absolute URL.
+# Source-verified JS: maxstat.ru renders channel links as:
+#   <a href={channel.url} target="_blank" rel="noreferrer noopener">MAX</a>
+# The text is exactly "MAX" — unique on the page, nothing else matches.
+# a.href (DOM property) always returns the absolute URL even for relative attributes.
 _JS_COPY_MAX_LINKS = (
     "copy(JSON.stringify("
     "[...document.querySelectorAll('a')]"
-    ".filter(a=>{"
-    "let td=a.closest('td');"
-    "return td&&td.className.includes('px-3')&&"
-    "a.innerText.trim().startsWith('MAX')&&"
-    "a.href.startsWith('http');"
-    "})"
+    ".filter(a=>"
+    "a.innerText.trim()==='MAX'"
+    "&&a.href.startsWith('http')"
+    ")"
     ".map(a=>a.href)"
     "))"
 )
