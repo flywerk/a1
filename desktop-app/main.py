@@ -437,9 +437,12 @@ class ClickerWorker(QThread):
 
 # JavaScript pasted into Chrome DevTools console.
 # DevTools' built-in copy() writes value to clipboard without permission prompts.
+# Uses DOM property `a.href` (always absolute URL) — NOT the CSS attribute selector
+# which would miss relative hrefs like href="/catalog/page/2" used by Next.js/React apps.
 _JS_COPY_MAX_LINKS = (
     "copy(JSON.stringify("
-    "[...document.querySelectorAll('a[href^=\"https://max.ru/\"]')]"
+    "[...document.querySelectorAll('a')]"
+    ".filter(a=>a.href.startsWith('https://max.ru/'))"
     ".map(a=>a.href)"
     "))"
 )
@@ -521,18 +524,20 @@ class ChannelsWorker(QThread):
             return
 
         # ── Step 2: Open DevTools console, extract URLs via copy() ───────────
-        pyautogui.hotkey("ctrl", "shift", "j")   # open Console panel
-        self._interruptible_sleep(900)
+        # Ctrl+Shift+J: opens Console panel AND focuses its input automatically.
+        pyautogui.hotkey("ctrl", "shift", "j")
+        self._interruptible_sleep(1500)           # enough time for DevTools to load
         if self._stop:
             pyautogui.hotkey("ctrl", "shift", "j")  # close before bail
             return
 
-        # Paste the JS expression — DevTools console is now focused
+        # Paste JS directly — do NOT send Ctrl+A first:
+        # Ctrl+A would apply to the page (not DevTools input) if focus shifted,
+        # causing the console input to lose focus before we paste.
         pyperclip.copy(_JS_COPY_MAX_LINKS)
-        pyautogui.hotkey("ctrl", "a")             # clear any existing text
-        pyautogui.hotkey("ctrl", "v")             # paste JS
-        pyautogui.press("enter")
-        self._interruptible_sleep(800)
+        pyautogui.hotkey("ctrl", "v")             # paste JS into console input
+        pyautogui.press("enter")                  # execute
+        self._interruptible_sleep(1000)           # wait for copy() to write clipboard
 
         # Read URLs from clipboard (copy() wrote them there)
         raw = pyperclip.paste()
