@@ -299,25 +299,21 @@ QLabel#WindowTitle {{
 /* Radio button (the round selector on the left of each progress bar) */
 QPushButton#PickerDot {{
     background-color: transparent;
-    color: {TEXT_MUTED};
-    border: 1px solid {BORDER};
+    border: 2px solid {BORDER};
     border-radius: 14px;
     min-width: 28px;
     max-width: 28px;
     min-height: 28px;
     max-height: 28px;
     padding: 0;
-    font-size: 18px;
-    font-weight: 700;
 }}
 QPushButton#PickerDot:hover {{
     border-color: {SECONDARY};
-    color: {SECONDARY};
+    background-color: rgba(18, 130, 119, 0.08);
 }}
 QPushButton#PickerDot:checked {{
     border-color: {SECONDARY};
-    color: {SECONDARY};
-    background-color: rgba(18, 130, 119, 0.12);
+    background-color: {SECONDARY};
 }}
 """
 
@@ -430,48 +426,32 @@ class ClickerWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
-# Channels worker — opens links in Chrome via DevTools Protocol (CDP)
-# Requires Chrome to be launched with --remote-debugging-port=9222
+# Channels worker — uses pyautogui to interact with Chrome:
+#   1. Ctrl+2  → second pinned tab
+#   2. Opens DevTools console (Ctrl+Shift+J), extracts all https://max.ru/ hrefs
+#      into clipboard using the DevTools copy() API, then closes DevTools
+#   3. Opens each URL in a new tab via Ctrl+T + paste, with configurable delay
+#
+# No special Chrome launch flags required.
 # ---------------------------------------------------------------------------
 
-
-JS_FIND_MAX_RU_LINKS = r"""
-(() => {
-  const urls = [];
-  const ths = document.querySelectorAll('th');
-  for (const th of ths) {
-    if ((th.innerText || '').trim() !== 'Ссылка') continue;
-    const headerRow = th.parentElement;
-    const idx = Array.prototype.indexOf.call(headerRow.children, th);
-    if (idx < 0) continue;
-    const table = th.closest('table');
-    if (!table) continue;
-    const rows = table.querySelectorAll('tr');
-    for (const row of rows) {
-      if (row === headerRow) continue;
-      const cell = row.children[idx];
-      if (!cell) continue;
-      const anchors = cell.querySelectorAll('a[href^="https://max.ru/"]');
-      for (const a of anchors) {
-        if (!urls.includes(a.href)) urls.push(a.href);
-      }
-    }
-  }
-  return urls;
-})()
-"""
+# JavaScript pasted into Chrome DevTools console.
+# DevTools' built-in copy() writes value to clipboard without permission prompts.
+_JS_COPY_MAX_LINKS = (
+    "copy(JSON.stringify("
+    "[...document.querySelectorAll('a[href^=\"https://max.ru/\"]')]"
+    ".map(a=>a.href)"
+    "))"
+)
 
 
 class ChannelsWorker(QThread):
-    """Connects to a running Chrome on port 9222, finds max.ru/ links under
-    the «Ссылка» column on the second tab and opens them one by one."""
+    """Pyautogui-based: opens max.ru/ links from the 2nd pinned Chrome tab."""
 
     countdown = pyqtSignal(int)
     progress = pyqtSignal(int, int)
     finished_ok = pyqtSignal()
     failed = pyqtSignal(str)
-
-    DEBUG_PORT = 9222
 
     def __init__(self, delay_sec: int, count: int, gap_ms: int) -> None:
         super().__init__()
@@ -484,6 +464,7 @@ class ChannelsWorker(QThread):
         self._stop = True
 
     def _interruptible_sleep(self, total_ms: int) -> bool:
+        """Sleep in 50 ms slices; returns False if cancelled."""
         elapsed = 0
         while elapsed < total_ms:
             if self._stop:
@@ -493,8 +474,22 @@ class ChannelsWorker(QThread):
             elapsed += chunk
         return not self._stop
 
+    def _try_focus_chrome(self) -> None:
+        """Best-effort: bring a Chrome window to the foreground (Windows only)."""
+        try:
+            import pygetwindow as gw  # type: ignore  # bundled with pyautogui
+            wins = (
+                gw.getWindowsWithTitle("Google Chrome")
+                or gw.getWindowsWithTitle("Chrome")
+            )
+            if wins:
+                wins[0].activate()
+                time.sleep(0.3)
+        except Exception:
+            pass
+
     def run(self) -> None:
-        # Pre-start countdown
+        # ── Countdown ────────────────────────────────────────────────────────
         for s in range(self.delay_sec, 0, -1):
             if self._stop:
                 return
@@ -506,91 +501,84 @@ class ChannelsWorker(QThread):
             self.finished_ok.emit()
             return
 
-        # Lazy imports so the module loads even if websocket-client is missing
         try:
-            import urllib.request
-            from websocket import create_connection  # type: ignore
-        except Exception as exc:  # pragma: no cover - import guard
-            self.failed.emit(f"Не удалось загрузить websocket-client: {exc}")
+            import pyautogui
+            import pyperclip  # type: ignore  # always available (pyautogui dep)
+        except Exception as exc:
+            self.failed.emit(f"Не удалось загрузить pyautogui/pyperclip: {exc}")
             return
 
-        # Discover tabs from Chrome's debug endpoint
+        pyautogui.FAILSAFE = True
+        pyautogui.PAUSE = 0
+
+        # ── Step 1: Focus Chrome, switch to 2nd pinned tab ──────────────────
+        self._try_focus_chrome()
+        if self._stop:
+            return
+        pyautogui.hotkey("ctrl", "2")
+        self._interruptible_sleep(600)
+        if self._stop:
+            return
+
+        # ── Step 2: Open DevTools console, extract URLs via copy() ───────────
+        pyautogui.hotkey("ctrl", "shift", "j")   # open Console panel
+        self._interruptible_sleep(900)
+        if self._stop:
+            pyautogui.hotkey("ctrl", "shift", "j")  # close before bail
+            return
+
+        # Paste the JS expression — DevTools console is now focused
+        pyperclip.copy(_JS_COPY_MAX_LINKS)
+        pyautogui.hotkey("ctrl", "a")             # clear any existing text
+        pyautogui.hotkey("ctrl", "v")             # paste JS
+        pyautogui.press("enter")
+        self._interruptible_sleep(800)
+
+        # Read URLs from clipboard (copy() wrote them there)
+        raw = pyperclip.paste()
+
+        # Close DevTools
+        pyautogui.hotkey("ctrl", "shift", "j")
+        self._interruptible_sleep(400)
+
+        if self._stop:
+            return
+
+        # ── Step 3: Parse URLs ───────────────────────────────────────────────
         try:
-            with urllib.request.urlopen(
-                f"http://127.0.0.1:{self.DEBUG_PORT}/json", timeout=3
-            ) as r:
-                tabs_data = json.loads(r.read().decode("utf-8"))
+            urls: list[str] = json.loads(raw)
+            if not isinstance(urls, list):
+                raise ValueError("not a list")
         except Exception:
             self.failed.emit(
-                "Chrome не запущен с --remote-debugging-port=9222 (см. README)"
+                "Не удалось получить ссылки. "
+                "Убедитесь, что вторая вкладка Chrome содержит ссылки https://max.ru/"
             )
             return
 
-        page_tabs = [t for t in tabs_data if t.get("type") == "page"]
-        if len(page_tabs) < 2:
-            self.failed.emit("В Chrome не найдена вторая вкладка")
-            return
-        target = page_tabs[1]
-        ws_url = target.get("webSocketDebuggerUrl")
-        if not ws_url:
-            self.failed.emit("Не удалось получить WebSocket URL вкладки")
-            return
-
-        try:
-            ws = create_connection(ws_url, timeout=5)
-        except Exception as exc:
-            self.failed.emit(f"Не удалось подключиться к вкладке: {exc}")
-            return
-
-        msg_counter = [0]
-
-        def cdp(method: str, params: dict | None = None) -> dict:
-            msg_counter[0] += 1
-            mid = msg_counter[0]
-            ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
-            while True:
-                resp = json.loads(ws.recv())
-                if resp.get("id") == mid:
-                    return resp
-
-        try:
-            resp = cdp("Runtime.evaluate", {
-                "expression": JS_FIND_MAX_RU_LINKS,
-                "returnByValue": True,
-            })
-            urls = (
-                (resp.get("result") or {}).get("result", {}).get("value") or []
+        urls = [u for u in urls if isinstance(u, str) and u.startswith("https://max.ru/")]
+        if not urls:
+            self.failed.emit(
+                "На второй вкладке не найдено ссылок https://max.ru/"
             )
-            if not urls:
-                self.failed.emit(
-                    "На второй вкладке не найдено ссылок https://max.ru/ под колонкой «Ссылка»"
-                )
-                return
+            return
 
-            urls = urls[: self.count]
-            total = len(urls)
-            opened = 0
-            for url in urls:
-                if self._stop:
+        urls = urls[: self.count]
+        total = len(urls)
+
+        # ── Step 4: Open each URL in a new tab ──────────────────────────────
+        for idx, url in enumerate(urls):
+            if self._stop:
+                break
+            pyautogui.hotkey("ctrl", "t")         # open new tab (focuses address bar)
+            self._interruptible_sleep(250)
+            pyperclip.copy(url)
+            pyautogui.hotkey("ctrl", "v")         # paste URL into address bar
+            pyautogui.press("enter")
+            self.progress.emit(idx + 1, total)
+            if idx < total - 1:
+                if not self._interruptible_sleep(self.gap_ms):
                     break
-                escaped = url.replace("\\", "\\\\").replace("'", "\\'")
-                cdp("Runtime.evaluate", {
-                    "expression": f"window.open('{escaped}', '_blank')",
-                    "userGesture": True,
-                })
-                opened += 1
-                self.progress.emit(opened, total)
-                if opened < total and self.gap_ms > 0:
-                    if not self._interruptible_sleep(self.gap_ms):
-                        break
-        except Exception as exc:
-            self.failed.emit(f"Ошибка во время выполнения: {exc}")
-            return
-        finally:
-            try:
-                ws.close()
-            except Exception:
-                pass
 
         if not self._stop:
             self.finished_ok.emit()
@@ -920,7 +908,7 @@ class ProgressTab(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
-        radio = QPushButton("●")
+        radio = QPushButton("")
         radio.setObjectName("PickerDot")
         radio.setCheckable(True)
         radio.setCursor(Qt.CursorShape.PointingHandCursor)

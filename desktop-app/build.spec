@@ -10,10 +10,11 @@ a = Analysis(
     datas=[('app.ico', '.')],
     hiddenimports=[
         'pyautogui',
+        'pyperclip',
         'pyscreeze',
         'mouseinfo',
         'pytweening',
-        'websocket',
+        'pygetwindow',
     ],
     hookspath=[],
     hooksconfig={},
