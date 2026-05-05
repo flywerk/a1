@@ -437,12 +437,19 @@ class ClickerWorker(QThread):
 
 # JavaScript pasted into Chrome DevTools console.
 # DevTools' built-in copy() writes value to clipboard without permission prompts.
-# Uses DOM property `a.href` (always absolute URL) — NOT the CSS attribute selector
-# which would miss relative hrefs like href="/catalog/page/2" used by Next.js/React apps.
+# Selects <a> elements whose visible text starts with "MAX" and that live inside a
+# <td class="px-3 py-3 align-middle lg:px-4"> table cell (the structure on max.ru).
+# Tailwind classes contain colons/slashes so we use .className.includes() instead of
+# a CSS attribute selector. a.href is the DOM property — always an absolute URL.
 _JS_COPY_MAX_LINKS = (
     "copy(JSON.stringify("
     "[...document.querySelectorAll('a')]"
-    ".filter(a=>a.href.startsWith('https://max.ru/'))"
+    ".filter(a=>{"
+    "let td=a.closest('td');"
+    "return td&&td.className.includes('px-3')&&"
+    "a.innerText.trim().startsWith('MAX')&&"
+    "a.href.startsWith('http');"
+    "})"
     ".map(a=>a.href)"
     "))"
 )
