@@ -427,10 +427,10 @@ class ClickerWorker(QThread):
 
 # ---------------------------------------------------------------------------
 # Channels worker — uses pyautogui to interact with Chrome:
-#   1. Ctrl+2  → second pinned tab
-#   2. Opens DevTools console (Ctrl+Shift+J), extracts all https://max.ru/ hrefs
-#      into clipboard using the DevTools copy() API, then closes DevTools
-#   3. Opens each URL in a new tab via Ctrl+T + paste, with configurable delay
+#   1. Countdown — user manually focuses the desired Chrome tab.
+#   2. Opens DevTools console (Ctrl+Shift+J), extracts all <a>MAX</a> hrefs into
+#      the clipboard via the DevTools copy() API, then closes DevTools.
+#   3. Opens each URL in a new tab via Ctrl+T + paste, with configurable delay.
 #
 # No special Chrome launch flags required.
 # ---------------------------------------------------------------------------
@@ -454,7 +454,9 @@ _JS_COPY_MAX_LINKS = (
 
 
 class ChannelsWorker(QThread):
-    """Pyautogui-based: opens max.ru/ links from the 2nd pinned Chrome tab."""
+    """Pyautogui-based: extracts MAX channel links from the currently active Chrome tab
+    and opens each one in a new tab. The countdown lets the user manually switch to
+    the right tab/window before extraction begins."""
 
     countdown = pyqtSignal(int)
     progress = pyqtSignal(int, int)
@@ -482,20 +484,6 @@ class ChannelsWorker(QThread):
             elapsed += chunk
         return not self._stop
 
-    def _try_focus_chrome(self) -> None:
-        """Best-effort: bring a Chrome window to the foreground (Windows only)."""
-        try:
-            import pygetwindow as gw  # type: ignore  # bundled with pyautogui
-            wins = (
-                gw.getWindowsWithTitle("Google Chrome")
-                or gw.getWindowsWithTitle("Chrome")
-            )
-            if wins:
-                wins[0].activate()
-                time.sleep(0.3)
-        except Exception:
-            pass
-
     def run(self) -> None:
         # ── Countdown ────────────────────────────────────────────────────────
         for s in range(self.delay_sec, 0, -1):
@@ -519,16 +507,12 @@ class ChannelsWorker(QThread):
         pyautogui.FAILSAFE = True
         pyautogui.PAUSE = 0
 
-        # ── Step 1: Focus Chrome, switch to 2nd pinned tab ──────────────────
-        self._try_focus_chrome()
-        if self._stop:
-            return
-        pyautogui.hotkey("ctrl", "2")
-        self._interruptible_sleep(600)
-        if self._stop:
-            return
+        # NOTE: We work with whatever tab/window is currently focused — the
+        # countdown gave the user time to click on the correct Chrome tab.
+        # Do NOT try to auto-focus Chrome or switch tabs — that would land us
+        # on the wrong page if multiple Chrome windows are open.
 
-        # ── Step 2: Open DevTools console, extract URLs via copy() ───────────
+        # ── Step 1: Open DevTools console, extract URLs via copy() ──────────
         # Ctrl+Shift+J: opens Console panel AND focuses its input automatically.
         pyautogui.hotkey("ctrl", "shift", "j")
         self._interruptible_sleep(1500)           # enough time for DevTools to load
@@ -554,29 +538,31 @@ class ChannelsWorker(QThread):
         if self._stop:
             return
 
-        # ── Step 3: Parse URLs ───────────────────────────────────────────────
+        # ── Step 2: Parse URLs ───────────────────────────────────────────────
         try:
             urls: list[str] = json.loads(raw)
             if not isinstance(urls, list):
                 raise ValueError("not a list")
         except Exception:
             self.failed.emit(
-                "Не удалось получить ссылки. "
-                "Убедитесь, что вторая вкладка Chrome содержит ссылки https://max.ru/"
+                "Не удалось получить ссылки из активной вкладки Chrome. "
+                "Убедитесь, что вкладка с каталогом каналов открыта и активна, "
+                "а DevTools (F12) свободна."
             )
             return
 
-        urls = [u for u in urls if isinstance(u, str) and u.startswith("https://max.ru/")]
+        urls = [u for u in urls if isinstance(u, str) and u.startswith("http")]
         if not urls:
             self.failed.emit(
-                "На второй вкладке не найдено ссылок https://max.ru/"
+                "На активной вкладке не найдено ссылок MAX. "
+                "Проверьте, что страница каталога каналов полностью загрузилась."
             )
             return
 
         urls = urls[: self.count]
         total = len(urls)
 
-        # ── Step 4: Open each URL in a new tab ──────────────────────────────
+        # ── Step 3: Open each URL in a new tab ──────────────────────────────
         for idx, url in enumerate(urls):
             if self._stop:
                 break
